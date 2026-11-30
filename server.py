@@ -115,6 +115,13 @@ def init_db():
         con.execute("ALTER TABLE listings ADD COLUMN equipment TEXT")
     except sqlite3.OperationalError:
         pass
+    for stmt in ("ALTER TABLE listings ADD COLUMN kind TEXT", "ALTER TABLE listings ADD COLUMN title TEXT",
+                 "ALTER TABLE listings ADD COLUMN extra TEXT", "ALTER TABLE clans ADD COLUMN league TEXT",
+                 "ALTER TABLE clans ADD COLUMN capital_hall INTEGER", "ALTER TABLE clans ADD COLUMN updated_at INTEGER"):
+        try:
+            con.execute(stmt)
+        except sqlite3.OperationalError:
+            pass
     if con.execute("SELECT COUNT(*) FROM equipment").fetchone()[0] == 0:
         for hero, items in _EQ.items():
             for name, rarity in items:
@@ -247,7 +254,7 @@ def limited(key, limit, window):
 
 
 # ======================= تورنمنت‌ها =======================
-TYPES = {"solo": (64, 128), "clan": (16, 32)}
+TYPES = {"solo": (8, 16, 32, 64, 128), "clan": (8, 16, 32)}
 LIVE_HOSTS = ("www.aparat.com", "aparat.com", "www.youtube.com", "www.youtube-nocookie.com", "player.twitch.tv")
 
 
@@ -390,14 +397,14 @@ def do_draw(tid, forced=False):
             return None
         if t["type"] == "solo":
             ids = [r[0] for r in q("SELECT tg_id FROM t_players WHERE tid=?", (tid,))]
-            total = t["capacity"] // 4 if n == t["capacity"] else (16 if n <= 64 else 32)
+            total = t["capacity"] // 4 if n == t["capacity"] else max(1, min(t["capacity"] // 4, n // 2))
             random.shuffle(ids)
             q("DELETE FROM t_groups WHERE tid=?", (tid,), None, True)
             for i, uid in enumerate(ids):
                 q("INSERT INTO t_groups(tid,tg_id,group_no) VALUES(?,?,?)", (tid, uid, i % total + 1), None, True)
         else:
             ids = [r[0] for r in q("SELECT clan_id FROM t_clans WHERE tid=?", (tid,))]
-            total = 16 if n <= 16 else 32
+            total = n
             random.shuffle(ids)
             for i, cid in enumerate(ids):
                 q("UPDATE t_clans SET seed=? WHERE tid=? AND clan_id=?", (i + 1, tid, cid), None, True)
@@ -456,29 +463,91 @@ def tournament_detail(tid):
 
 
 # ======================= کلن‌ها =======================
-def add_clan(uid, name, tag, level, members, desc):
-    name, tag = clean(name, 2, 30), norm_tag(tag)
-    desc = clean(desc, 0, 200) if desc else ""
+def add_clan(uid, name, tag, level, members, desc, league="", capital=None):
+    tag = norm_tag(tag)
+    if not tag:
+        return False, "تگ کلن معتبر نیست (مثل #2PP0LQ8)."
+    info = {}
+    if COC_KEY:
+        try:
+            info = coc_clan_lookup(tag)
+        except CocError:
+            info = {}
+    name = clean(name, 2, 40) or clean(info.get("name") or "", 2, 40)
+    league = clean(league or "", 0, 40) or clean(info.get("league") or "", 0, 40) or ""
+    desc = clean(desc, 0, 3000) if desc else ""
+    if desc is None:
+        return False, "توضیحات زیادی طولانیه."
     try:
-        level, members = int(level), int(members)
-    except (TypeError, ValueError):
-        return False, "سطح و تعداد اعضا باید عدد باشن."
-    if not name or not tag or desc is None:
-        return False, "نام یا تگ کلن معتبر نیست."
-    if not (1 <= level <= 100) or not (1 <= members <= 50):
-        return False, "سطح بین ۱ تا ۱۰۰ و اعضا بین ۱ تا ۵۰ باشه."
+        level = int_in(level if str(level or "").strip() else info.get("level"), 0, 999)
+        members = int_in(members if str(members or "").strip() else info.get("members"), 0, 999)
+        capital = int_in(capital if str(capital or "").strip() else info.get("capital_hall"), 0, 99, True)
+    except ValueError:
+        return False, "سطح کلن و تعداد اعضا باید عدد باشن (یا دریافت خودکار از بازی فعال باشه)."
+    if not name:
+        return False, "اسم کلن لازمه."
     if q("SELECT COUNT(*) FROM clans WHERE owner_id=? AND status!='rejected'", (uid,), "one")[0] >= MAX_CLANS_PER_USER:
         return False, "حداکثر %d کلن می‌تونی ثبت کنی." % MAX_CLANS_PER_USER
     if q("SELECT 1 FROM clans WHERE tag=? AND status!='rejected'", (tag,), "one"):
         return False, "این کلن قبلاً ثبت شده است."
-    cid = q("INSERT INTO clans(owner_id,name,tag,level,members,description,status,created_at) VALUES(?,?,?,?,?,?,?,?)",
-            (uid, name, tag, level, members, desc, "pending", now()), "id", True)
+    cid = q("INSERT INTO clans(owner_id,name,tag,level,members,description,status,created_at,league,capital_hall,updated_at) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?)", (uid, name, tag, level, members, desc, "pending", now(), league, capital, now() if info else 0), "id", True)
     kb = types.InlineKeyboardMarkup()
     kb.row(types.InlineKeyboardButton("✅ تأیید", callback_data="cl:ok:%d" % cid),
            types.InlineKeyboardButton("❌ رد", callback_data="cl:no:%d" % cid))
-    notify_staff("🛡 کلن جدید #%d\nنام: %s\nتگ: %s\nسطح: %d | اعضا: %d\nتوضیح: %s\nثبت‌کننده: %s\nلینک: %s" %
-                 (cid, name, tag, level, members, desc or "-", who(uid), clan_link(tag)), kb)
+    notify_staff("🛡 کلن جدید #%d\nنام: %s\nتگ: %s\nلول: %d | اعضا: %d | لیگ: %s | کپیتال: %s\nتوضیح: %s\nثبت‌کننده: %s\nلینک: %s" %
+                 (cid, name, tag, level, members, league or "-", capital if capital is not None else "-", desc or "-", who(uid), clan_link(tag)), kb)
     return True, "کلن ثبت شد و منتظر تأیید ادمینه."
+
+
+_clan_refresh = {"lock": threading.Lock(), "last": 0}
+
+
+def coc_clan_lookup(tag):
+    tag = norm_tag(tag)
+    if not tag:
+        raise CocError("تگ کلن معتبر نیست.")
+    if not COC_KEY:
+        raise CocError("دریافت خودکار هنوز فعال نشده؛ مشخصات رو دستی وارد کن.")
+    req = urllib.request.Request(COC_BASE + "/clans/" + urllib.parse.quote(tag, safe=""),
+                                 headers={"Authorization": "Bearer " + COC_KEY, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise CocError({404: "این کلن تو بازی پیدا نشد.", 403: "کلید API یا آی‌پی سرور مجاز نیست.",
+                        429: "درخواست زیاده، کمی بعد امتحان کن."}.get(e.code, "خطا از سمت بازی (%d)." % e.code))
+    except Exception:
+        raise CocError("اتصال به سرور بازی ممکن نشد.")
+    cap = (data.get("clanCapital") or {}).get("capitalHallLevel")
+    return {"tag": tag, "name": data.get("name", ""), "level": data.get("clanLevel"), "members": data.get("members"),
+            "league": (data.get("warLeague") or {}).get("name", ""), "capital_hall": cap,
+            "capital_league": (data.get("capitalLeague") or {}).get("name", ""), "description": data.get("description", "")}
+
+
+def refresh_clans():
+    if not _clan_refresh["lock"].acquire(False):
+        return
+    try:
+        for cid, tag in q("SELECT id,tag FROM clans WHERE status='approved' AND COALESCE(updated_at,0) < ? ORDER BY COALESCE(updated_at,0) LIMIT 30",
+                          (now() - 120,)):
+            try:
+                i = coc_clan_lookup(tag)
+            except CocError:
+                continue
+            q("UPDATE clans SET name=COALESCE(NULLIF(?, ''), name), level=COALESCE(?, level), members=COALESCE(?, members), "
+              "league=COALESCE(NULLIF(?, ''), league), capital_hall=COALESCE(?, capital_hall), updated_at=? WHERE id=?",
+              (i.get("name"), i.get("level"), i.get("members"), i.get("league"), i.get("capital_hall"), now(), cid), None, True)
+            time.sleep(0.3)
+    finally:
+        _clan_refresh["lock"].release()
+
+
+def maybe_refresh_clans():
+    # با بازدید از صفحه کلن‌ها، اطلاعات کلن‌هایی که بیش از ۲ دقیقه کهنه شده‌ن از بازی به‌روز می‌شه (حداکثر هر ۲۰ ثانیه یک دور)
+    if COC_KEY and now() - _clan_refresh["last"] > 20:
+        _clan_refresh["last"] = now()
+        threading.Thread(target=refresh_clans, daemon=True).start()
 
 
 def who(uid):
@@ -595,7 +664,7 @@ def norm_tag_loose(text):
     return "#" + t if re.fullmatch(r"[0-9A-Z]{2,20}", t) else None
 
 
-def add_listing(uid, d):
+def add_listing_account(uid, d):
     u = q("SELECT username FROM users WHERE tg_id=?", (uid,), "one")
     if not u or not u[0]:
         return False, "برای فروش باید تو تلگرام یوزرنیم داشته باشی (Settings > Username) و بعد یک بار ربات رو /start کنی."
@@ -639,8 +708,9 @@ def add_listing(uid, d):
                 equip.append({"name": info["name"], "level": lvl, "max": info["max"]})
             elif e.get("hero") in HERO_NAMES:
                 nm = clean(e.get("name"), 2, 40)
+                rar = e.get("rarity") if e.get("rarity") in EQ_MAX else "common"
                 if nm:
-                    equip.append({"name": nm, "level": lvl, "max": 0, "hero": e["hero"], "custom": True})
+                    equip.append({"name": nm, "level": lvl, "max": EQ_MAX[rar], "hero": e["hero"], "custom": True, "rarity": rar})
     except (ValueError, AttributeError, TypeError):
         return False, "لول ابلیتی‌ها باید عدد باشه."
     desc = clean(d.get("description") or "", 0, 3000)
@@ -652,7 +722,7 @@ def add_listing(uid, d):
     raws = [decode_photo(p) for p in photos]
     if not all(raws):
         return False, "یکی از عکس‌ها معتبر نیست یا زیادی بزرگه."
-    if q("SELECT 1 FROM listings WHERE tag=? AND status IN ('pending','approved')", (tag,), "one"):
+    if q("SELECT 1 FROM listings WHERE tag=? AND COALESCE(kind,'account')='account' AND status IN ('pending','approved')", (tag,), "one"):
         return False, "برای این تگ قبلاً آگهی ثبت شده است."
     if q("SELECT COUNT(*) FROM listings WHERE seller_id=? AND status IN ('pending','approved')", (uid,), "one")[0] >= 50:
         return False, "حداکثر ۵۰ آگهی فعال می‌تونی داشته باشی."
@@ -774,6 +844,122 @@ def del_equipment(eid):
     return True, "حذف شد."
 
 
+def need_username(uid):
+    u = q("SELECT username FROM users WHERE tg_id=?", (uid,), "one")
+    return not u or not u[0]
+
+
+def listing_label(kind, tag, th, title):
+    if kind == "clan":
+        return "کلن %s" % tag
+    if kind == "item":
+        return title or "آیتم"
+    return "%s | TH%s" % (tag, th)
+
+
+def save_listing_photos(lid, raws):
+    names = []
+    for i, raw in enumerate(raws):
+        fn = "l%d_%d.jpg" % (lid, i)
+        with open(os.path.join(UPLOAD_DIR, fn), "wb") as f:
+            f.write(raw)
+        names.append(fn)
+    q("UPDATE listings SET photos=? WHERE id=?", (json.dumps(names), lid), None, True)
+
+
+def notify_listing(lid, kind, label, price, uid):
+    kb = types.InlineKeyboardMarkup()
+    kb.row(types.InlineKeyboardButton("✅ تأیید", callback_data="ls:ok:%d" % lid),
+           types.InlineKeyboardButton("❌ رد", callback_data="ls:no:%d" % lid))
+    notify_staff("🛒 آگهی جدید #%d (%s)\n%s | قیمت: %s تومان\nفروشنده: %s\n(جزئیات تو پنل سایت)" %
+                 (lid, {"clan": "کلن", "item": "آیتم"}.get(kind, "اکانت"), label, format(price, ","), who(uid)), kb)
+
+
+def listing_price_photos(d, need_photos=True):
+    price = int_in(d.get("price"), 1, 10 ** 12)
+    photos = d.get("photos") or []
+    if not isinstance(photos, list) or len(photos) > (8 if need_photos else 0):
+        raise ValueError("photos")
+    raws = [decode_photo(p) for p in photos]
+    if not all(raws):
+        raise ValueError("badphoto")
+    return price, raws
+
+
+def add_listing_clan(uid, d):
+    if need_username(uid):
+        return False, "برای فروش باید تو تلگرام یوزرنیم داشته باشی (Settings > Username) و بعد یک بار ربات رو /start کنی."
+    tag = norm_tag_loose(d.get("tag"))
+    if not tag:
+        return False, "تگ کلن معتبر نیست."
+    info = {}
+    if COC_KEY:
+        try:
+            info = coc_clan_lookup(tag)
+        except CocError:
+            info = {}
+    pick = lambda k, ik: d.get(k) if str(d.get(k) or "").strip() else info.get(ik)
+    try:
+        level = int_in(pick("level", "level"), 0, 999)
+        members = int_in(pick("members", "members"), 0, 999)
+        capital = int_in(pick("capital_hall", "capital_hall"), 0, 99, True)
+    except ValueError:
+        return False, "لول کلن و تعداد اعضا باید عدد باشن (یا دریافت خودکار فعال باشه)."
+    try:
+        price, raws = listing_price_photos(d)
+    except ValueError as e:
+        return False, "قیمت باید فقط عدد باشه." if str(e) != "photos" and str(e) != "badphoto" else \
+            ("حداکثر ۸ عکس می‌شه گذاشت." if str(e) == "photos" else "یکی از عکس‌ها معتبر نیست یا زیادی بزرگه.")
+    name = clean(d.get("name") or info.get("name") or "", 0, 40)
+    league = clean(d.get("league") or info.get("league") or "", 0, 40)
+    desc = clean(d.get("description") or "", 0, 3000)
+    if name is None or league is None or desc is None:
+        return False, "یکی از متن‌ها زیادی طولانیه."
+    if q("SELECT 1 FROM listings WHERE tag=? AND kind='clan' AND status IN ('pending','approved')", (tag,), "one"):
+        return False, "برای این کلن قبلاً آگهی ثبت شده است."
+    if q("SELECT COUNT(*) FROM listings WHERE seller_id=? AND status IN ('pending','approved')", (uid,), "one")[0] >= 50:
+        return False, "حداکثر ۵۰ آگهی فعال می‌تونی داشته باشی."
+    extra = {"name": name, "level": level, "members": members, "league": league, "capital_hall": capital,
+             "capital_league": clean(info.get("capital_league") or "", 0, 40) or ""}
+    lid = q("INSERT INTO listings(seller_id,tag,price,th,exp_level,heroes,abilities,abilities_max,units_percent,map_percent,"
+            "description,photos,status,created_at,equipment,kind,title,extra) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (uid, tag, price, 0, None, "[]", 0, 0, None, None, desc, "[]", "pending", now(), "[]", "clan", "", json.dumps(extra)), "id", True)
+    save_listing_photos(lid, raws)
+    notify_listing(lid, "clan", "کلن %s %s | لول %d | اعضا %d | لیگ %s | کپیتال %s" % (name, tag, level, members, league or "-", capital if capital is not None else "-"), price, uid)
+    return True, "آگهی کلن ثبت شد و بعد از تأیید ادمین تو فروشگاه میاد."
+
+
+def add_listing_item(uid, d):
+    if need_username(uid):
+        return False, "برای فروش باید تو تلگرام یوزرنیم داشته باشی (Settings > Username) و بعد یک بار ربات رو /start کنی."
+    title = clean(d.get("title") or "", 2, 80)
+    if not title:
+        return False, "اسم محصول لازمه (۲ تا ۸۰ حرف)."
+    try:
+        price = int_in(d.get("price"), 1, 10 ** 12)
+    except ValueError:
+        return False, "قیمت باید فقط عدد باشه."
+    desc = clean(d.get("description") or "", 0, 3000)
+    if desc is None:
+        return False, "توضیحات زیادی طولانیه."
+    if q("SELECT COUNT(*) FROM listings WHERE seller_id=? AND status IN ('pending','approved')", (uid,), "one")[0] >= 50:
+        return False, "حداکثر ۵۰ آگهی فعال می‌تونی داشته باشی."
+    lid = q("INSERT INTO listings(seller_id,tag,price,th,exp_level,heroes,abilities,abilities_max,units_percent,map_percent,"
+            "description,photos,status,created_at,equipment,kind,title,extra) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (uid, "", price, 0, None, "[]", 0, 0, None, None, desc, "[]", "pending", now(), "[]", "item", title, "{}"), "id", True)
+    notify_listing(lid, "item", title, price, uid)
+    return True, "آگهی آیتم ثبت شد و بعد از تأیید ادمین تو فروشگاه میاد."
+
+
+def add_listing(uid, d):
+    kind = d.get("kind") or "account"
+    if kind == "clan":
+        return add_listing_clan(uid, d)
+    if kind == "item":
+        return add_listing_item(uid, d)
+    return add_listing_account(uid, d)
+
+
 def delete_listing(lid):
     row = q("SELECT photos FROM listings WHERE id=?", (lid,), "one")
     if row:
@@ -804,21 +990,31 @@ def listing_dict(r):
     return {"id": r[0], "tag": r[1], "price": r[2], "th": r[3], "exp_level": r[4], "heroes": json.loads(r[5] or "[]"),
             "abilities": r[6], "abilities_max": r[7], "units_percent": r[8], "map_percent": r[9], "description": r[10],
             "photos": ["/uploads/" + os.path.basename(f) for f in json.loads(r[11] or "[]")], "seller": r[12] or "", "status": r[13],
-            "equipment": json.loads(r[14] or "[]")}
+            "equipment": json.loads(r[14] or "[]"), "kind": r[15] or "account", "title": r[16] or "",
+            "extra": json.loads(r[17] or "{}")}
 
 
 LISTING_COLS = ("l.id,l.tag,l.price,l.th,l.exp_level,l.heroes,l.abilities,l.abilities_max,l.units_percent,l.map_percent,"
-                "l.description,l.photos,u.username,l.status,l.equipment")
+                "l.description,l.photos,u.username,l.status,l.equipment,l.kind,l.title,l.extra")
 
 
 def clans_public():
-    return [{"name": r[0], "tag": r[1], "level": r[2], "members": r[3], "description": r[4], "link": clan_link(r[1])}
-            for r in q("SELECT name,tag,level,members,description FROM clans WHERE status='approved' ORDER BY id")]
+    return [{"name": r[0], "tag": r[1], "level": r[2], "members": r[3], "description": r[4], "league": r[5] or "",
+             "capital_hall": r[6], "link": clan_link(r[1])}
+            for r in q("SELECT name,tag,level,members,description,league,capital_hall FROM clans WHERE status='approved' ORDER BY id")]
+
+
+def public_listing(r):
+    # تگ اکانت و تگ و اسم کلن عمداً تو لیست عمومی نیست؛ فقط فروشنده و ادمین‌ها می‌بینن
+    d = listing_dict(r)
+    d.pop("tag", None)
+    d["extra"] = {k: v for k, v in d["extra"].items() if k != "name"}
+    return d
 
 
 def store_payload():
-    return [listing_dict(r) for r in q("SELECT %s FROM listings l LEFT JOIN users u ON u.tg_id=l.seller_id "
-                                       "WHERE l.status='approved' ORDER BY l.id DESC LIMIT 200" % LISTING_COLS)]
+    return [public_listing(r) for r in q("SELECT %s FROM listings l LEFT JOIN users u ON u.tg_id=l.seller_id "
+                                         "WHERE l.status='approved' ORDER BY l.id DESC LIMIT 300" % LISTING_COLS)]
 
 
 def listing_action(uid, d):
@@ -854,14 +1050,15 @@ def me_payload(uid):
         "JOIN clans c ON c.id=tc.clan_id WHERE c.owner_id=?", (uid,))]
     clans = [{"id": r[0], "name": r[1], "tag": r[2], "status": r[3]} for r in q(
         "SELECT id,name,tag,status FROM clans WHERE owner_id=? ORDER BY id", (uid,))]
-    listings = [{"id": r[0], "tag": r[1], "price": r[2], "th": r[3], "status": r[4]} for r in q(
-        "SELECT id,tag,price,th,status FROM listings WHERE seller_id=? AND status!='sold' ORDER BY id DESC", (uid,))]
+    listings = [{"id": r[0], "tag": r[1], "price": r[2], "th": r[3], "status": r[4], "kind": r[5] or "account", "title": r[6] or ""} for r in q(
+        "SELECT id,tag,price,th,status,kind,title FROM listings WHERE seller_id=? AND status!='sold' ORDER BY id DESC", (uid,))]
     return {"id": uid, "name": u[0], "username": u[1], "role": role_of(uid), "regs": regs, "clans": clans, "listings": listings}
 
 
 def overview_payload(uid):
-    cl = lambda s: [{"id": r[0], "name": r[1], "tag": r[2], "level": r[3], "members": r[4], "description": r[5]}
-                    for r in q("SELECT id,name,tag,level,members,description FROM clans WHERE status=? ORDER BY id", (s,))]
+    cl = lambda s: [{"id": r[0], "name": r[1], "tag": r[2], "level": r[3], "members": r[4], "description": r[5],
+                     "league": r[6] or "", "capital_hall": r[7]}
+                    for r in q("SELECT id,name,tag,level,members,description,league,capital_hall FROM clans WHERE status=? ORDER BY id", (s,))]
     ls = lambda s: [listing_dict(r) for r in q("SELECT %s FROM listings l LEFT JOIN users u ON u.tg_id=l.seller_id "
                                                "WHERE l.status=? ORDER BY l.id DESC LIMIT 100" % LISTING_COLS, (s,))]
     out = {"role": role_of(uid), "tournaments": tours_list(), "pendingClans": cl("pending"), "approvedClans": cl("approved"),
@@ -1021,6 +1218,7 @@ class Handler(BaseHTTPRequestHandler):
                 d = tournament_detail(qid)
                 return self.send(200, d) if d else self.err(404, "تورنمنت پیدا نشد.")
             if path == "/api/clans":
+                maybe_refresh_clans()
                 return self.send(200, {"clans": clans_public()})
             if path == "/api/store":
                 return self.send(200, {"listings": store_payload()})
@@ -1076,7 +1274,15 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/cancel-registration":
                 return ok_msg(cancel_registration(tid, uid))
             if path == "/api/clans":
-                return ok_msg(add_clan(uid, d.get("name"), d.get("tag"), d.get("level"), d.get("members"), d.get("description")))
+                return ok_msg(add_clan(uid, d.get("name"), d.get("tag"), d.get("level"), d.get("members"), d.get("description"),
+                                       d.get("league"), d.get("capital_hall")))
+            if path == "/api/coc-clan-lookup":
+                if limited("coc:%d" % uid, 15, 600):
+                    return self.err(429, "درخواست زیاد.")
+                try:
+                    return self.send(200, coc_clan_lookup(d.get("tag")))
+                except CocError as e:
+                    return self.err(400, str(e))
             if path == "/api/coc-lookup":
                 if limited("coc:%d" % uid, 15, 600):
                     return self.err(429, "درخواست زیاد.")
@@ -1258,15 +1464,15 @@ def on_pending(m):
 def on_pending_listings(m):
     if not staff_only(m):
         return
-    rows = q("SELECT id,tag,price,th,seller_id FROM listings WHERE status='pending' ORDER BY id")
+    rows = q("SELECT id,tag,price,th,seller_id,kind,title FROM listings WHERE status='pending' ORDER BY id")
     if not rows:
         bot.send_message(m.chat.id, "آگهی منتظری نیست.")
     for r in rows:
         kb = types.InlineKeyboardMarkup()
         kb.row(types.InlineKeyboardButton("✅ تأیید", callback_data="ls:ok:%d" % r[0]),
                types.InlineKeyboardButton("❌ رد", callback_data="ls:no:%d" % r[0]))
-        bot.send_message(m.chat.id, "آگهی #%d\nتگ: %s | TH%d | %s تومان\nفروشنده: %s\n(عکس‌ها رو تو پنل سایت ببین)" %
-                         (r[0], r[1], r[3], format(r[2], ","), who(r[4])), reply_markup=kb)
+        bot.send_message(m.chat.id, "آگهی #%d\n%s | %s تومان\nفروشنده: %s\n(جزئیات رو تو پنل سایت ببین)" %
+                         (r[0], listing_label(r[5] or "account", r[1], r[3], r[6]), format(r[2], ","), who(r[4])), reply_markup=kb)
 
 
 def admins_view(chat_id):
