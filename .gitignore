@@ -1,0 +1,10 @@
+config.txt
+.env*
+.db
+.sqlite
+uploads/
+videos/
+assets/
+.venv/
+pycache/
+*.log
