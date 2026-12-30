@@ -1,0 +1,20 @@
+[Unit]
+Description=WarHold web and Telegram bot
+After=network-online.target
+Wants=network-online.target
+[Service]
+User=warhold
+WorkingDirectory=/opt/warhold
+EnvironmentFile=/etc/warhold.env
+Environment=DB_PATH=/var/lib/warhold/warhold.db
+StateDirectory=warhold
+StateDirectoryMode=0700
+ExecStart=/opt/warhold/.venv/bin/python -u /opt/warhold/server.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+[Install]
+WantedBy=multi-user.target
